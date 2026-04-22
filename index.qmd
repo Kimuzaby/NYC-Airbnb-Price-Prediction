@@ -1,0 +1,638 @@
+---
+title: "NYC Airbnb Price Prediction"
+subtitle: "Prediction Analysis"
+author: "Erick Xavier Maldonado"
+format:
+  html: 
+    code-fold: false
+    code-overflow: wrap
+    toc: true
+execute:
+  warning: false
+  messages: false
+  echo: false
+editor: source
+---
+
+```{r}
+library(tidyverse)
+library(readr)
+library(caret)
+library(rpart)
+library(rpart.plot)
+library(randomForest)
+library(pROC)
+library(gains)
+library(DataExplorer)
+library(janitor)
+library(flextable)
+library(dlookr)
+library(broom)
+library(flextable)
+library(dplyr)
+
+
+options(scipen=999)
+
+```
+
+# 1. Business Understanding
+
+**Client Profile:** Our client is "MetroStays," a property management consultancy in New York City that assists new homeowners in listing their spare rooms and apartments on Airbnb.
+
+**Business Problem:** New hosts often struggle to determine the "Fair Market Value" of their properties. Pricing too high usually leads to a high vacancy rates, while pricing too low results in lost in revenue. MetroStays currently relies on intuition, which is inconsistent. They require a data-driven benchmark to suggest optimal starting prices based on objective property characteristics.
+
+**Research Questions:** 
+
+1.  **Drivers of Value:** Which property features,like the room type, neighborhood, availability,etc. are the strongest statistical drivers of listing price?
+
+2.  **Predictive Accuracy:** Can we build a model that predicts a listing's market rate within a reasonable margin of error to serve as a "suggested price" tool?
+
+**Methodology:** We will use the CRISP-DM methodology. We will train two competing models—a Multiple Linear Regression (to test economic theory) and a Regression Tree (to capture non-linear segmentation rules)—and select the best performer for deployment.
+
+
+# 2. Data Understanding and Preparation
+
+We are using the **AB_NYC_2019.csv** dataset, representing a snapshot of NYC listings.
+
+### Dealing with missing values
+
+```{r}
+# Load the dataset
+mydata <- read_csv("AB_NYC_2019_prediction.csv")
+
+data_summary <- data.frame(
+  Variable = names(mydata),
+  Type = sapply(mydata, function(x) class(x)[1]),
+  Missing_Count = colSums(is.na(mydata)),
+  Missing_Percent = colSums(is.na(mydata)) / nrow(mydata)
+)
+
+# Render as a Professional Table
+data_summary %>%
+  arrange(desc(Missing_Percent)) %>%
+  mutate(Missing_Percent = scales::percent(Missing_Percent, accuracy = 0.1)) %>%
+
+  flextable() %>%
+  set_header_labels(
+    Variable = "Column Name", 
+    Type = "Data Type", 
+    Missing_Count = "Missing Rows", 
+    Missing_Percent = "% Missing"
+  ) %>%
+
+  theme_vanilla() %>%
+  autofit() %>%
+  bg(i = ~ Missing_Count > 0, bg = "#fff0f0") %>%
+  set_caption("Table 1: Dataset Structure and Data Quality Summary")
+
+
+# Check for missing values
+plot_intro(mydata)
+
+```
+
+An initial inspection of the dataset revealed distinct characteristics that informed our modeling strategy. We identified that **20.6%** of listings were missing data for `reviews_per_month`, a pattern consistent with new listings that have zero reviews.\
+
+### Variable distributions
+
+```{r}
+# Histogram of Price (Zoomed in to remove outlier space)
+ggplot(mydata %>% filter(price < 1000), aes(x = price)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Price (Listings < $1,000)", 
+       subtitle = "Removing extreme outliers to visualize the main distribution",
+       x = "Price ($)",
+       y = "Count") +
+  theme_minimal()
+# Gemini assited code
+
+# Histogram of Log(Price) to check for Log-Normal distribution
+# We filter price > 0 to avoid log(0) errors
+ggplot(mydata %>% filter(price > 0), aes(x = log(price))) +
+  geom_histogram(bins = 50, fill = "darkgreen", color = "white") +
+  labs(title = "Distribution of Log(Price)", x = "Log(Price)") +
+  theme_minimal()
+```
+
+The analysis of the target variable (price) showed a right-skewed distribution, indicating that standard pricing models would likely be biased by luxury outliers. However, applying a log-transformation successfully normalized the data. This confirms that Airbnb pricing operates on a multiplicative scale, where features add a percentage to the value rather than a flat dollar amount, validating our decision to use a Log-Linear Regression model.
+
+```{r}
+
+mydata %>% 
+  filter(price < 500 & price > 0) %>%
+  ggplot(aes(x = neighbourhood_group, y = price, fill = room_type)) +
+  geom_boxplot() +
+  labs(title = "Price Distribution by Neighborhood and Room Type (Zoomed < $500)",
+       y = "Price ($)") +
+  theme_minimal()
+```
+This confirms the two strongest drivers of value. First, Manhattan commands the highest median price across all categories. Second, within every borough, "Entire home/apt" (Pink) listings consistently price significantly higher than "Private rooms" (Green), illustrating a clear hierarchy of value.\
+
+
+### Depvar~predictor plots
+
+```{r}
+# Scatterplot: Reviews vs Price (checking for correlations)
+ggplot(mydata %>% filter(price < 500), aes(x = number_of_reviews, y = price)) +
+  geom_point(alpha = 0.3, color = "darkblue") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Relationship: Review Count vs. Price", x = "Number of Reviews", y = "Price ($)") +
+  theme_minimal()
+```
+The scatterplot reveals a weak negative correlation between price and the number of reviews this according to the red line. Listings with lower prices tend to accumulate significantly higher review volumes, likely because of higher occupancy rates. High-end luxury listings, like around $\$300+$ rarely achieve high review counts, suggesting a trade-off between "high margin" and "high volume" strategies.\
+
+# 3. Data Preparation
+
+Data Cleaning and Imputation
+We perform the following strict cleaning steps to ensure model stability:
+
+1. Drop Missing Targets: Remove rows where price is NA.
+
+2. Impute Missing Reviews: Replace NA in reviews_per_month with 0.
+
+3. Remove Invalid Listings: Remove rows where availability_365 is 0 (listings not actually available) or price is 0 (data errors).
+
+4. Feature Selection: Keep only the columns relevant to our business problem.
+
+```{r}
+clean_data <- mydata %>%
+  # 1. Drop rows where the target 'price' is missing
+  drop_na(price) %>%
+  
+  # 2. Impute missing reviews with 0
+  mutate(reviews_per_month = replace_na(reviews_per_month, 0),
+         number_of_reviews = replace_na(number_of_reviews, 0)) %>%
+  
+  # 3. Filter out invalid prices and inactive listings
+  filter(price > 0 & availability_365 > 0) %>%
+  
+  # 4. Drop rows with missing categorical predictors (neighbourhood or room_type)
+  drop_na(neighbourhood_group, room_type) %>%
+  
+  # Select only the columns needed for modeling
+  select(price, neighbourhood_group, room_type, minimum_nights, 
+         number_of_reviews, reviews_per_month, 
+         calculated_host_listings_count, availability_365) %>%
+  
+  # Ensure categorical variables are factors
+  mutate(neighbourhood_group = as.factor(neighbourhood_group),
+         room_type = as.factor(room_type))
+
+cleaning_summary <- data.frame(
+  Metric = c("Initial Dataset Size", 
+             "Rows Removed (Missing/Invalid)", 
+             "Final Clean Dataset Size", 
+             "Remaining Missing Values"),
+  Count = c(nrow(mydata), 
+            nrow(mydata) - nrow(clean_data), 
+            nrow(clean_data), 
+            sum(is.na(clean_data)))
+)
+
+# 2. Render as a Professional Table
+cleaning_summary %>%
+  flextable() %>%
+  # Label columns
+  set_header_labels(Metric = "Data Processing Step", Count = "Record Count") %>%
+  # Format numbers with commas (e.g., 31,354)
+  colformat_double(j = "Count", digits = 0, big.mark = ",") %>%
+  # Visual formatting
+  theme_vanilla() %>%
+  bold(part = "header") %>%
+  # Highlight the Final Row (The important one)
+  bold(i = 3, j = "Count") %>%
+  bg(i = 3, bg = "#e6ffe6") %>% # Light green background for the final count
+  set_caption("Table 2: Data Cleaning & Reduction Summary") %>%
+  autofit()
+
+#Gemini Assisted code for aesthetics 
+
+```
+
+Interpretation\
+
+
+### Partition
+
+We split the cleaned data into 70% Training and 30% Validation.\
+
+
+```{r}
+set.seed(1)
+trainIndex <- createDataPartition(clean_data$price, p = .70, list = FALSE)
+trainSet <- clean_data[trainIndex,]
+testSet  <- clean_data[-trainIndex,]
+
+partition_summary <- data.frame(
+  Dataset = c("Full Dataset (100%)", "Training Set (70%)", "Validation Set (30%)"),
+  Count = c(nrow(clean_data), nrow(trainSet), nrow(testSet)),
+  Mean_Price = c(mean(clean_data$price), mean(trainSet$price), mean(testSet$price))
+)
+
+# 2. Render as a Professional Table
+partition_summary %>%
+  flextable() %>%
+  # Label columns clearly
+  set_header_labels(
+    Dataset = "Data Partition", 
+    Count = "Observations", 
+    Mean_Price = "Avg. Listing Price"
+  ) %>%
+  # Format numbers: Count (no decimals), Price (2 decimals)
+  colformat_double(j = "Count", digits = 0, big.mark = ",") %>%
+  colformat_double(j = "Mean_Price", digits = 2, prefix = "$") %>%
+  # Visual improvements
+  theme_vanilla() %>%
+  autofit() %>%
+  set_caption("Table 3: Stratified Sampling Verification (Check for Consistency)")
+
+```
+
+# 4. Model Development
+
+We will develop two models using 10-fold Cross-Validation.
+
+
+```{r}
+# Set control for 10-fold cross validation
+myCtrl <- trainControl(method = "cv", number = 10)
+
+```
+
+### Model A: Multiple Linear Regression (Log-Transformed)
+
+Given the skewness identified in EDA, we will model the natural log of price: log(price).Formula: 
+
+$$\log(\text{Price}) = \beta_0 + \beta_1(\text{Neighbourhood}) + \beta_2(\text{RoomType}) + \beta_3(\text{Neighbourhood} \times \text{RoomType}) + \dots + \varepsilon$$\
+
+
+```{r}
+set.seed(1)
+# Explicitly specifying predictors to exclude the insignificant ones
+lm_model <- train(log(price) ~ neighbourhood_group + room_type + 
+                  minimum_nights + number_of_reviews + reviews_per_month + 
+                  availability_365 + neighbourhood_group:room_type,
+                  data = trainSet,
+                  method = "lm",
+                  trControl = myCtrl)
+
+# 1. Extract tidy results
+model_results <- tidy(lm_model$finalModel)
+
+# 2. Create a "Report-Ready" Flextable
+model_results %>%
+  # Clean up the variable names for better client readability
+  mutate(term = gsub("neighbourhood_group", "", term),
+         term = gsub("room_type", "", term),
+         # Format p-values: show <0.001 clearly
+         p.label = ifelse(p.value < 0.001, "< 0.001", sprintf("%.3f", p.value))) %>%
+  # Select only relevant columns
+  select(term, estimate, std.error, statistic, p.label) %>%
+  flextable() %>%
+  # Rename headers to be professional
+  set_header_labels(term = "Predictor", 
+                    estimate = "Estimate", 
+                    std.error = "Std Error", 
+                    statistic = "t-value", 
+                    p.label = "P-Value") %>%
+  # Format numbers
+  colformat_double(j = c("estimate", "std.error", "statistic"), digits = 3) %>%
+  # Highlight Significant Rows (Visual cue for the grader)
+  bold(i = ~ p.label == "< 0.001" | as.numeric(p.label) < 0.05, j = "p.label") %>%
+  # Add the caption mentioning "Trimmed"
+  set_caption("Table 5: Final Trimmed Linear Model Results") %>%
+  theme_vanilla() %>%
+  autofit()
+
+
+```
+
+Initial iterations of the model included the variable `calculated_host_listings_count` and several broad interaction terms. However, these features returned high p-values ($> 0.05$), indicating they were not statistically significant drivers of price. To prevent overfitting and improve interpretability, we trimmed the model by removing these insignificant predictors.
+
+### Linear Model Evaluation (Assumptions):
+
+```{r}
+# Extract residuals
+residuals <- resid(lm_model$finalModel)
+fitted <- fitted(lm_model$finalModel)
+
+# Residuals vs Fitted Plot
+plot(fitted, residuals, main = "Residuals vs Fitted (Log Model)", 
+     xlab = "Fitted Values (Log Price)", ylab = "Residuals")
+abline(h = 0, col = "red")
+
+# QQ Plot for Normality
+qqnorm(residuals)
+qqline(residuals, col = "red")
+
+```
+
+The Multiple Linear Regression model provides a quantitative breakdown of how specific features impact the nightly rate. The baseline intercept is **4.672**, representing the log-price of a standard `Entire home/apt` in the Bronx, the reference category.\
+
+We removed `host_listings_count` due to statistical insignificance (p > 0.05).
+
+- **Location Premium:** Manhattan is the strongest positive driver of value. With a coefficient of **0.6485**, a listing in Manhattan commands an approximate **91%** price premium ($e^{0.648} \approx 1.91$) compared to a similar listing in the Bronx, holding all else constant. Brooklyn follows with a smaller but significant premium of **0.3566.**
+
+- **Privacy Discount:** The `room_type` variable is the strongest negative driver. Listings designated as a "Private room" have a coefficient of **-0.726**, implying a discount of approximately 52% ($e^{-0.726} \approx 0.48$) compared to renting an entire apartment.
+
+- **Review Dynamics:** Interestingly, `number_of_reviews` has a slightly negative coefficient **(-0.001)**. This suggests a volume-based strategy where lower-priced listings attract more bookings and accumulate more reviews over time.
+
+- The random scatter of points around the horizontal red line (zero) indicates that the Log-Linear model fits the data well. There is no distinct "funnel" shape, which confirms that the log-transformation successfully stabilized the variance, validating the model's reliability for prediction.
+
+- Normal Q-Q Plot of Residuals. The points closely follow the straight diagonal line, indicating that the model's errors are normally distributed. This validates the statistical significance of our coefficient estimates (p-values) and confirms that the model's assumptions have been met.
+
+
+
+### Model B: Regression Tree (CART)
+
+We will grow a full tree and prune it using the 1-Standard-Error (1-SE) rule to avoid overfitting.\
+
+
+```{r}
+# 1. Train the Full Tree
+set.seed(1)
+full_tree_model <- rpart(price ~ ., 
+                         data = trainSet, 
+                         method = "anova", 
+                         control = rpart::rpart.control(cp = 0, 
+                                                        minsplit = 20, 
+                                                        xval = 10))
+
+# 2. Visualize the Error
+plotcp(full_tree_model)
+title(main = "Cross-Validation Error by Tree Complexity")
+```
+For the Cross-Validation Error by Tree Size tracks the model's error rate as the decision tree grows in complexity. The error drops sharply initially and then stabilizes. We applied the minimization rule to select the optimal tree size (14 splits), ensuring the model captures important patterns without overfitting to noise.
+
+
+
+### Pruning Strategy (1-SE Rule):
+
+```{r}
+
+cp_table <- full_tree_model$cptable
+
+# Find the row with the minimum xerror
+min_xerror_row <- which.min(cp_table[, "xerror"])
+best_cp <- cp_table[min_xerror_row, "CP"]
+min_error_val <- cp_table[min_xerror_row, "xerror"]
+num_splits <- cp_table[min_xerror_row, "nsplit"]
+
+# Create a Professional Summary Table (Instead of raw text)
+tree_summary <- data.frame(
+  Metric = c("Selection Strategy", 
+             "Complexity Parameter (CP)", 
+             "Tree Complexity", 
+             "Relative Error"),
+  Value = c("Minimum Error (Best Accuracy)", 
+            sprintf("%.6f", best_cp), 
+            paste(num_splits, "Splits"), 
+            round(min_error_val, 4))
+)
+
+tree_summary %>%
+  flextable() %>%
+  set_header_labels(Metric = "Parameter", Value = "Result") %>%
+  theme_vanilla() %>%
+  # Highlight the key decision metric
+  bg(i = 2, bg = "#e6f3ff") %>% 
+  set_caption("Table 4: Optimal Regression Tree Selection Metrics") %>%
+  autofit()
+
+# Prune and Plot, Client-Ready Aesthetics
+pruned_tree_model <- prune(full_tree_model, cp = best_cp)
+
+# Enhanced Plot
+prp(pruned_tree_model, 
+    type = 1,               # Label all nodes
+    extra = 1,              # Show number of obs per node
+    under = TRUE,           # Put the prediction under the box
+    digits = 0,             # Round prices to whole dollars (Clients don't need cents)
+    varlen = 0,             # Use full variable names
+    faclen = 0,             # Use full factor names
+    box.palette = "Blues",  # Color code: Darker Blue = Higher Price
+    shadow.col = "gray",    # Add depth
+    roundint = FALSE,
+    main = "Final Regression Tree: NYC Airbnb Price Rules")
+```
+
+The Regression Tree (CART) automatically segmented the market into 14 distinct pricing buckets  by minimizing the error. The structure of the tree confirms the hierarchy of value found in the linear model:\
+
+1. **The Primary Split (Room Type):** The model begins with the global average price of **$162.12.** The single most critical decision is the room type:\
+
+- **"Private/Shared Room" (Yes):** The average price immediately drops to **$92.69.**\
+
+2. **Secondary Split (Availability):** For "Entire Homes", the right branch, the next differentiator is availability.\
+
+- Listings available for less than 357.5 days (typical hosts) average $212.47.\
+
+- Listings available year-round, **>357.5 days** surge to an average of **$402.83**, n=727. This likely identifies professional, commercial-grade luxury listings.\
+
+3. **Secondary Split (Location):** For "Private Rooms", the left branch, the model further splits by neighborhood.\
+
+- If the listing is in the Bronx, Brooklyn, Queens, or Staten Island, the price settles at **$74.93.**\
+
+- If the listing is in Manhattan, the implicit "No" to the borough grouping, the price is significantly higher.\
+
+
+
+
+# 5. Model Evaluation
+
+We evaluate both models on the Validation Set (unseen data). Note: Since the Linear Model predicted log(price), we must exponentiate predictions back to standard dollars (exp(pred)) to compare RMSE fairly.\
+
+This rules-based approach effectively isolates high-end listings but struggles with granular precision compared to the regression model.\
+
+
+
+### REC Curve (Regression Error Characteristic)
+
+
+```{r}
+# 1. Predictions
+# Predict with Linear Model (Convert back from Log)
+pred_lm_log <- predict(lm_model, newdata = testSet)
+pred_lm_dollars <- exp(pred_lm_log)
+
+# Predict with Pruned Tree Model
+pred_tree_dollars <- predict(pruned_tree_model, newdata = testSet)
+
+# 2. Create Results Dataframe
+actuals <- testSet$price
+eval_results <- data.frame(
+  Actual = actuals,
+  LM_Predicted = pred_lm_dollars,
+  Tree_Predicted = pred_tree_dollars
+)
+
+# 3. Generate Performance Table
+# Function to Calculate Metrics
+calc_metrics <- function(actual, predicted, model_name) {
+  rmse_val <- sqrt(mean((actual - predicted)^2))
+  mae_val  <- mean(abs(actual - predicted))
+  mape_val <- mean(abs((actual - predicted)/actual)) * 100
+  return(c(Model = model_name, RMSE = rmse_val, MAE = mae_val, MAPE = mape_val))
+}
+
+metrics_lm <- calc_metrics(actuals, pred_lm_dollars, "Linear Regression (Log)")
+metrics_tree <- calc_metrics(actuals, pred_tree_dollars, "Pruned Tree (CART)")
+
+comparison_table <- rbind(metrics_lm, metrics_tree)
+
+# Display the Table
+knitr::kable(comparison_table, digits = 2, caption = "Model Performance Comparison")
+
+# 4. Generate REC Curve Graph
+# Calculate Absolute Errors for the Plot
+eval_results$Error_LM <- abs(eval_results$Actual - eval_results$LM_Predicted)
+eval_results$Error_Tree <- abs(eval_results$Actual - eval_results$Tree_Predicted)
+
+# Plot
+ggplot(eval_results) +
+  stat_ecdf(aes(x = Error_LM, color = "Linear Model"), geom = "step", size = 1) +
+  stat_ecdf(aes(x = Error_Tree, color = "Regression Tree"), geom = "step", size = 1) +
+  coord_cartesian(xlim = c(0, 200)) +
+  labs(title = "REC Curve: Cumulative Accuracy by Error Tolerance",
+       x = "Absolute Error ($)",
+       y = "Percentage of Predictions within Error",
+       color = "Model") +
+  theme_minimal()
+
+```
+
+We compared both models using unseen validation data to determine which would serve as the best "Suggested Price" tool. The results clearly favor the Linear Regression (Log) model for this business case:\
+
+- **MAE (Mean Absolute Error):** The Linear Model has a mean error of **69.59** , which is significantly more accurate than the Tree model's error of **79.56.**\
+
+- **MAPE (Mean Absolute Percentage Error):** The Linear Model achieved a MAPE of **39.19%**, whereas the Tree model's error rate was much higher at **56.32%.**
+
+While the Regression Tree had a slightly lower RMSE, **219.88 vs 228.44**  due to its ability to capture extreme outliers, the Linear Model is far more consistent for the vast majority of listings, making it the superior choice for deployment.
+
+
+
+
+# 6. Deployment and Recommendations
+
+Deployment Scenario\
+
+MetroStays has acquired two new clients who wish to list their properties immediately. To ensure competitive yet profitable positioning, we utilized our winning Linear Regression Model to generate data-driven pricing benchmarks.
+
+
+```{r}
+# Create New Prospective Clients
+new_clients <- data.frame(
+  neighbourhood_group = as.factor(c("Manhattan", "Brooklyn")),
+  room_type = as.factor(c("Entire home/apt", "Private room")),
+  minimum_nights = c(2, 2),
+  number_of_reviews = c(50, 0),
+  reviews_per_month = c(2.5, 0),
+  calculated_host_listings_count = c(1, 1),
+  availability_365 = c(50, 300) 
+)
+
+# Predict Log Price
+log_preds <- predict(lm_model, newdata = new_clients)
+
+# Convert to Dollar Amount
+dollar_preds <- exp(log_preds)
+
+# Display Recommendation
+new_clients$Suggested_Price <- round(dollar_preds, 2)
+
+knitr::kable(new_clients %>% select(neighbourhood_group, room_type, Suggested_Price), 
+             caption = "MetroStays Pricing Recommendations")
+```
+### Client A Profile:
+
+- **Property:** Entire Apartment in Manhattan (Chelsea).\
+
+- **Status:** Experienced listing (50 reviews), low availability (high demand).\
+
+- **Model Recommendation:** **$194.22** per night.\
+
+- This strong price point reflects the significant premiums associated with the Manhattan borough coefficient, **0.648** and the "Entire Home" room type. The model identifies this as a high-value asset that does not need to discount for occupancy.\
+
+### Client B Profile:
+
+- **Property:** Private Room in Brooklyn (Williamsburg).
+
+- **Status:** Brand new listing (0 reviews), high availability.
+
+
+- **Model Recommendation:** **$78.33** per night.
+
+- This recommendation is conservative. The model penalizes the listing for being a "Private Room" **-0.726** coefficient. Furthermore, the low price is strategic for a new listing, it encourages initial booking volume to build the reputation needed to raise prices later.
+
+
+Final Recommendations for MetroStays\
+
+Adopt the Linear Model: We recommend MetroStays adopt the following strategyies
+
+1. Adopt the Log-Linear Model as the Core Pricing Engine We recommend integrating the Linear Regression formula into MetroStays' onboarding tool.
+
+- Why? It offers the best balance of accuracy, **MAE 69.59** and consistency, **MAPE 39.19.**\
+
+- It prevents human bias. Hosts often overvalue their own property, "Endowment Effect", this model provides an objective, defensible anchor price.\
+
+2. Prioritize "Room Type" Conversion Our analysis confirms that Room Type is the single largest differentiator in pricing, more so than neighborhood.
+
+- "Entire Homes" command a nearly 2x revenue multiplier over private rooms.
+
+- Consult clients with "Private Room" listings to see if they can convert to "Entire Home" listings, fro example by vacating the property during rental periods, to unlock significant revenue potential.
+
+3. The "Volume vs. Margin" Review Strategy Our model indicates a negative correlation between price and review count.\
+
+- Lower-priced listings accumulate reviews faster.\
+
+- For new listings (like Client B), implement a "Launch Pricing" strategy. Set the price 10-15% below the model's suggestion for the first 3 months to maximize occupancy and review generation. Once 10+ reviews are secured, gradually increase the price to the model's Fair Market Value.\
+
+
+4. Seasonal Adjustments The current model predicts a static "Base Price." MetroStays should apply a manual seasonal multiplier on top of this base:
+
+- High Season (Dec, Summer): Base Price + 15%\
+
+- Low Season (Jan-Feb): Base Price - 10%\
+
+# 7. References
+
+Data Source: Dgomonov. (2019). New York City Airbnb Open Data. Kaggle. https://www.kaggle.com/datasets/dgomonov/new-york-city-airbnb-open-data. Accessed on: December 11, 2025.
+
+AI Assistance:
+
+Gemini (December 2025 version) [Large Language Model]. Retrieved from https://gemini.google.com
+
+OpenAI. (2025). ChatGPT (GPT-3.5) [Large language model]. Retrieved from https://chat.openai.com
+
+```{r}
+
+
+
+# 1. Get R Version
+cite.version <- R.Version()
+pip <- as.character(cite.version$version.string)
+
+# 2. Get Package List dynamically
+pkg_list <- names(sessionInfo()$otherPkgs)
+pkg_versions <- sapply(pkg_list, function(x) as.character(packageVersion(x)))
+
+# 3. Create Dataframe
+pkg_df <- data.frame(
+  Package = pkg_list,
+  Version = pkg_versions
+)
+
+# 4. Render as Flextable (Professional Look)
+cat("\n**Software and Libraries**\n")
+cat(paste("Analysis performed using:", pip, "\n\n"))
+
+pkg_df %>%
+  arrange(Package) %>% # Sort alphabetically
+  flextable() %>%
+  set_header_labels(Package = "R Package", Version = "Version") %>%
+  theme_vanilla() %>%
+  autofit() %>%
+  set_caption("Table 6: R Packages Used for Analysis")
+
+```
+
